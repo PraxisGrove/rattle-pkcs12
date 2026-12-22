@@ -1,0 +1,6 @@
+{
+  "name": "rattle_pkcs12_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

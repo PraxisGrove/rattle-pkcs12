@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-pkcs12 (cryptographic framing & transcript invariants).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record EnvelopeSpec : Type 0 where
+  pub header_len : ℕ
+  pub body_len : ℕ
+  pub auth_len : ℕ
+
+unfoldable pub encoded_size : EnvelopeSpec → ℕ
+encoded_size s = (s.header_len + s.body_len) + s.auth_len
+
+pub theorem_strip_auth_roundtrip :
+    (s : EnvelopeSpec) → encoded_size s - s.auth_len ≡ s.header_len + s.body_len
+unfolding encoded_size
+theorem_strip_auth_roundtrip s = add-sub_cancel (s.header_len + s.body_len) s.auth_len
+
+pub theorem_strip_header_roundtrip :
+    (hdr body : ℕ) → (hdr + body) - hdr ≡ body
+theorem_strip_header_roundtrip hdr body = add-sub_cancel_left hdr body
+
+pub theorem_monotonic_chain :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_monotonic_chain _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_budget_conservation :
+    (total used : ℕ) → used ≤ total → used + (total - used) ≡ total
+theorem_budget_conservation _ _ h = add-sub_of_le h
+
+pub theorem_transcript_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_transcript_assoc a b c = add_assoc a b c

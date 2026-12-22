@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-pkcs12: Pure-Rattle extended standard library package."""
+
+module(
+    name = "rattle_pkcs12",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_crypto", version = "0.2.0")
+bazel_dep(name = "rattle_aes256", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_aes256",
+    commit = "b455154226e224ed13401b8020673f443740510c",
+    remote = "https://github.com/PraxisGrove/rattle-aes256.git",
+)
+
+git_override(
+    module_name = "rattle_bigint",
+    commit = "40e6459091d9905f436bc724dc219017626c4816",
+    remote = "https://github.com/PraxisGrove/rattle-bigint.git",
+)
+
+git_override(
+    module_name = "rattle_crypto",
+    commit = "43f343a7a72212b9f4bb4036203d954d34d0c170",
+    remote = "https://github.com/PraxisGrove/rattle-crypto.git",
+)

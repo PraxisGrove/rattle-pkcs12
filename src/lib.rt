@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-pkcs12`: Pure-Rattle RFC 7292 PKCS#12 (`.p12` / `.pfx`) keystore bundle codec,
+//! RFC 8018 PBES2 (`PBKDF2-HMAC-SHA256` + `AES-256-CBC` PKCS#7 padding), and `HMAC-SHA256` MacData integrity.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_aes256::Aes256;
+use rattle_crypto::hmac::{hmac_sha256, pbkdf2_hmac_sha256_32};
+use rattle_crypto::subtle::ct_eq_32;
+use std::string::String;
+use std::vec::Vec;
+
+const TAG_INTEGER: u8 = 0x02;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_OID: u8 = 0x06;
+const TAG_UTF8_STRING: u8 = 0x0C;
+const TAG_SEQUENCE: u8 = 0x30;
+const TAG_SET: u8 = 0x31;
+
+// Standard PKCS#7 / PKCS#12 / PBES2 DER-encoded OID bodies
+const OID_DATA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01]; // 1.2.840.113549.1.7.1
+const OID_PBES2: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D]; // 1.2.840.113549.1.5.13
+const OID_PBKDF2: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0C]; // 1.2.840.113549.1.5.12
+const OID_HMAC_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x09]; // 1.2.840.113549.2.9
+const OID_AES256_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2A]; // 2.16.840.1.101.3.4.1.42
+const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]; // 2.16.840.1.101.3.4.2.1
+const OID_SHROUDED_KEY_BAG: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x0C, 0x0A, 0x01, 0x02];
+const OID_CERT_BAG: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x0C, 0x0A, 0x01, 0x03];
+const OID_X509_CERT: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x16, 0x01];
+const OID_FRIENDLY_NAME: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x14];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pkcs12Error {
+    Truncated,
+    InvalidDer,
+    UnsupportedVersion,
+    MacVerificationFailed,
+    InvalidPadding,
+    InvalidCiphertextLength,
+    MissingKeyBag,
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.push(tag);
+    let len = body.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xFFFF {
+        out.push(0x82);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x84);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_u32(v: u32) -> Vec<u8> {
+    let raw = v.to_be_bytes();
+    let mut start = 0usize;
+    while start < 3 && raw[start] == 0 {
+        start += 1;
+    }
+    let mut bytes = Vec::with_capacity(5);
+    if (raw[start] & 0x80) != 0 {
+        bytes.push(0x00);
+    }
+    bytes.extend_from_slice(&raw[start..]);
+    der_tlv(TAG_INTEGER, &bytes)
+}
+
+fn der_read(data: &[u8]) -> Result<(u8, &[u8], &[u8]), Pkcs12Error> {
+    if data.len() < 2 {
+        return Err(Pkcs12Error::Truncated);
+    }
+    let tag = data[0];
+    let (len, hdr) = if (data[1] & 0x80) == 0 {
+        (data[1] as usize, 2usize)
+    } else {
+        let n = (data[1] & 0x7F) as usize;
+        if n == 0 || n > 4 || data.len() < 2 + n {
+            return Err(Pkcs12Error::InvalidDer);
+        }
+        let mut l = 0usize;
+        let mut i = 0;
+        while i < n {
+            l = (l << 8) | (data[2 + i] as usize);
+            i += 1;
+        }
+        (l, 2 + n)
+    };
+    if data.len() < hdr + len {
+        return Err(Pkcs12Error::Truncated);
+    }
+    Ok((tag, &data[hdr..hdr + len], &data[hdr + len..]))
+}
+
+fn der_read_u32(bytes: &[u8]) -> Result<u32, Pkcs12Error> {
+    if bytes.is_empty() || bytes.len() > 5 {
+        return Err(Pkcs12Error::InvalidDer);
+    }
+    let slice = if bytes.len() == 5 && bytes[0] == 0 {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    let mut acc = 0u32;
+    for &b in slice {
+        acc = (acc << 8) | (b as u32);
+    }
+    Ok(acc)
+}
+
+// ---------------------------------------------------------------------------
+// 1. AES-256-CBC with PKCS#7 Padding & RFC 8018 PBES2
+// ---------------------------------------------------------------------------
+
+pub fn aes256_cbc_encrypt_pkcs7(key: &[u8; 32], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    let aes = Aes256::new(key);
+    let pad_len = 16 - (plaintext.len() % 16);
+    let mut padded = Vec::with_capacity(plaintext.len() + pad_len);
+    padded.extend_from_slice(plaintext);
+    padded.resize(plaintext.len() + pad_len, pad_len as u8);
+
+    let mut out = Vec::with_capacity(padded.len());
+    let mut prev = *iv;
+    let mut off = 0usize;
+    while off < padded.len() {
+        let mut blk = [0u8; 16];
+        let mut i = 0;
+        while i < 16 {
+            blk[i] = padded[off + i] ^ prev[i];
+            i += 1;
+        }
+        let ct = aes.encrypt_block(&blk);
+        out.extend_from_slice(&ct);
+        prev = ct;
+        off += 16;
+    }
+    out
+}
+
+pub fn aes256_cbc_decrypt_pkcs7(
+    key: &[u8; 32],
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, Pkcs12Error> {
+    if ciphertext.is_empty() || (ciphertext.len() % 16) != 0 {
+        return Err(Pkcs12Error::InvalidCiphertextLength);
+    }
+    let aes = Aes256::new(key);
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = *iv;
+    let mut off = 0usize;
+    while off < ciphertext.len() {
+        let mut ct = [0u8; 16];
+        ct.copy_from_slice(&ciphertext[off..off + 16]);
+        let dec = aes.decrypt_block(&ct);
+        let mut i = 0;
+        while i < 16 {
+            out.push(dec[i] ^ prev[i]);
+            i += 1;
+        }
+        prev = ct;
+        off += 16;
+    }
+    let pad = *out.last().ok_or(Pkcs12Error::InvalidPadding)? as usize;
+    if pad == 0 || pad > 16 || pad > out.len() {
+        return Err(Pkcs12Error::InvalidPadding);
+    }
+    for &b in &out[out.len() - pad..] {
+        if b as usize != pad {
+            return Err(Pkcs12Error::InvalidPadding);
+        }
+    }
+    out.truncate(out.len() - pad);
+    Ok(out)
+}
+
+/// RFC 8018 EncryptedPrivateKeyInfo (`PBES2(PBKDF2-HMAC-SHA256, AES-256-CBC)`).
+pub fn encrypt_pbes2_key(
+    pkcs8_key: &[u8],
+    password: &[u8],
+    salt: &[u8; 16],
+    iv: &[u8; 16],
+    iterations: u32,
+) -> Vec<u8> {
+    let key = pbkdf2_hmac_sha256_32(password, salt, iterations);
+    let ct = aes256_cbc_encrypt_pkcs7(&key, iv, pkcs8_key);
+
+    let mut prf_alg = der_tlv(TAG_OID, OID_HMAC_SHA256);
+    prf_alg.extend_from_slice(&[0x05, 0x00]); // NULL
+    let mut pbkdf2_params = der_tlv(TAG_OCTET_STRING, salt);
+    pbkdf2_params.extend_from_slice(&der_u32(iterations));
+    pbkdf2_params.extend_from_slice(&der_tlv(TAG_SEQUENCE, &prf_alg));
+    let mut kdf_alg = der_tlv(TAG_OID, OID_PBKDF2);
+    kdf_alg.extend_from_slice(&der_tlv(TAG_SEQUENCE, &pbkdf2_params));
+
+    let mut enc_alg = der_tlv(TAG_OID, OID_AES256_CBC);
+    enc_alg.extend_from_slice(&der_tlv(TAG_OCTET_STRING, iv));
+
+    let mut pbes2_params = der_tlv(TAG_SEQUENCE, &kdf_alg);
+    pbes2_params.extend_from_slice(&der_tlv(TAG_SEQUENCE, &enc_alg));
+
+    let mut alg_id = der_tlv(TAG_OID, OID_PBES2);
+    alg_id.extend_from_slice(&der_tlv(TAG_SEQUENCE, &pbes2_params));
+
+    let mut epki = der_tlv(TAG_SEQUENCE, &alg_id);
+    epki.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &ct));
+    der_tlv(TAG_SEQUENCE, &epki)
+}
+
+pub fn decrypt_pbes2_key(epki_der: &[u8], password: &[u8]) -> Result<Vec<u8>, Pkcs12Error> {
+    let (t, body, _) = der_read(epki_der)?;
+    if t != TAG_SEQUENCE {
+        return Err(Pkcs12Error::InvalidDer);
+    }
+    let (_, alg_b, rem) = der_read(body)?;
+    let (_, ct, _) = der_read(rem)?;
+    let (_, oid, p_rem) = der_read(alg_b)?;
+    if oid != OID_PBES2 {
+        return Err(Pkcs12Error::InvalidDer);
+    }
+    let (_, pbes2_seq, _) = der_read(p_rem)?;
+    let (_, kdf_seq, enc_rem) = der_read(pbes2_seq)?;
+    let (_, enc_seq, _) = der_read(enc_rem)?;
+
+    let (_, _kdf_oid, kdf_p_rem) = der_read(kdf_seq)?;
+    let (_, pbkdf2_seq, _) = der_read(kdf_p_rem)?;
+    let (_, salt, it_rem) = der_read(pbkdf2_seq)?;
+    let (_, it_bytes, _) = der_read(it_rem)?;
+    let iterations = der_read_u32(it_bytes)?;
+
+    let (_, _enc_oid, iv_rem) = der_read(enc_seq)?;
+    let (_, iv_slice, _) = der_read(iv_rem)?;
+    if iv_slice.len() != 16 {
+        return Err(Pkcs12Error::InvalidDer);
+    }
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(iv_slice);
+
+    let key = pbkdf2_hmac_sha256_32(password, salt, iterations);
+    aes256_cbc_decrypt_pkcs7(&key, &iv, ct)
+}
+
+// ---------------------------------------------------------------------------
+// 2. RFC 7292 PKCS#12 Bundle (`PFX` with `ShroudedKeyBag` + `CertBag` + `MacData`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pkcs12Bundle {
+    pub friendly_name: String,
+    pub private_key_der: Vec<u8>,
+    pub cert_chain_der: Vec<Vec<u8>>,
+}
+
+impl Pkcs12Bundle {
+    pub fn encode_pfx(
+        &self,
+        password: &[u8],
+        key_salt: &[u8; 16],
+        key_iv: &[u8; 16],
+        mac_salt: &[u8; 16],
+        iterations: u32,
+    ) -> Vec<u8> {
+        let epki = encrypt_pbes2_key(&self.private_key_der, password, key_salt, key_iv, iterations);
+        let mut key_bag = der_tlv(TAG_OID, OID_SHROUDED_KEY_BAG);
+        key_bag.extend_from_slice(&der_tlv(0xA0, &epki));
+        let mut attr_entry = der_tlv(TAG_OID, OID_FRIENDLY_NAME);
+        attr_entry.extend_from_slice(&der_tlv(TAG_SET, &der_tlv(TAG_UTF8_STRING, self.friendly_name.as_bytes())));
+        key_bag.extend_from_slice(&der_tlv(TAG_SET, &der_tlv(TAG_SEQUENCE, &attr_entry)));
+        let key_bag_der = der_tlv(TAG_SEQUENCE, &key_bag);
+
+        let mut bags = key_bag_der;
+        for cert in &self.cert_chain_der {
+            let mut cert_val = der_tlv(TAG_OID, OID_X509_CERT);
+            cert_val.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_OCTET_STRING, cert)));
+            let mut cbag = der_tlv(TAG_OID, OID_CERT_BAG);
+            cbag.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_SEQUENCE, &cert_val)));
+            bags.extend_from_slice(&der_tlv(TAG_SEQUENCE, &cbag));
+        }
+
+        let safe_contents = der_tlv(TAG_SEQUENCE, &bags);
+        let mut inner_ci = der_tlv(TAG_OID, OID_DATA);
+        inner_ci.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_OCTET_STRING, &safe_contents)));
+        let auth_safe_content = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_SEQUENCE, &inner_ci));
+
+        let mut auth_safe = der_tlv(TAG_OID, OID_DATA);
+        auth_safe.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_OCTET_STRING, &auth_safe_content)));
+        let auth_safe_der = der_tlv(TAG_SEQUENCE, &auth_safe);
+
+        // HMAC-SHA256 MacData over `auth_safe_content`
+        let mac_key = pbkdf2_hmac_sha256_32(password, mac_salt, iterations);
+        let mac_digest = hmac_sha256(&mac_key, &auth_safe_content);
+        let mut digest_alg = der_tlv(TAG_OID, OID_SHA256);
+        digest_alg.extend_from_slice(&[0x05, 0x00]);
+        let mut digest_info = der_tlv(TAG_SEQUENCE, &digest_alg);
+        digest_info.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &mac_digest));
+        let mut mac_data = der_tlv(TAG_SEQUENCE, &digest_info);
+        mac_data.extend_from_slice(&der_tlv(TAG_OCTET_STRING, mac_salt));
+        mac_data.extend_from_slice(&der_u32(iterations));
+
+        let mut pfx = der_u32(3); // PKCS#12 version 3
+        pfx.extend_from_slice(&auth_safe_der);
+        pfx.extend_from_slice(&der_tlv(TAG_SEQUENCE, &mac_data));
+        der_tlv(TAG_SEQUENCE, &pfx)
+    }
+
+    pub fn decode_pfx(pfx_der: &[u8], password: &[u8]) -> Result<Pkcs12Bundle, Pkcs12Error> {
+        let (t, pfx_body, _) = der_read(pfx_der)?;
+        if t != TAG_SEQUENCE {
+            return Err(Pkcs12Error::InvalidDer);
+        }
+        let (_, ver_b, r1) = der_read(pfx_body)?;
+        if der_read_u32(ver_b)? != 3 {
+            return Err(Pkcs12Error::UnsupportedVersion);
+        }
+        let (_, auth_safe_b, r2) = der_read(r1)?;
+        let (_, mac_data_b, _) = der_read(r2)?;
+
+        let (_, oid_data, r_as) = der_read(auth_safe_b)?;
+        if oid_data != OID_DATA {
+            return Err(Pkcs12Error::InvalidDer);
+        }
+        let (_, ctx0, _) = der_read(r_as)?;
+        let (_, auth_safe_content, _) = der_read(ctx0)?;
+
+        // Verify MacData before decrypting any key material
+        let (_, dig_info, m1) = der_read(mac_data_b)?;
+        let (_, mac_salt, m2) = der_read(m1)?;
+        let (_, mac_iter_b, _) = der_read(m2)?;
+        let mac_iter = der_read_u32(mac_iter_b)?;
+        let (_, _alg, d1) = der_read(dig_info)?;
+        let (_, expected_mac, _) = der_read(d1)?;
+        if expected_mac.len() != 32 {
+            return Err(Pkcs12Error::MacVerificationFailed);
+        }
+        let mut expected_arr = [0u8; 32];
+        expected_arr.copy_from_slice(expected_mac);
+        let mac_key = pbkdf2_hmac_sha256_32(password, mac_salt, mac_iter);
+        let actual_mac = hmac_sha256(&mac_key, auth_safe_content);
+        if !ct_eq_32(&expected_arr, &actual_mac) {
+            return Err(Pkcs12Error::MacVerificationFailed);
+        }
+
+        // Unpack AuthSafe -> SafeContents -> SafeBags
+        let (_, outer_seq, _) = der_read(auth_safe_content)?;
+        let (_, ci_seq, _) = der_read(outer_seq)?;
+        let (_, _, ci_rem) = der_read(ci_seq)?;
+        let (_, ci_ctx, _) = der_read(ci_rem)?;
+        let (_, sc_octets, _) = der_read(ci_ctx)?;
+        let (_, mut bags_cur, _) = der_read(sc_octets)?;
+
+        let mut friendly_name = String::new();
+        let mut private_key_der: Option<Vec<u8>> = None;
+        let mut cert_chain_der = Vec::new();
+
+        while !bags_cur.is_empty() {
+            let (_, bag_b, next) = der_read(bags_cur)?;
+            bags_cur = next;
+            let (_, bag_oid, b_rem) = der_read(bag_b)?;
+            let (_, bag_ctx, attr_rem) = der_read(b_rem)?;
+            if bag_oid == OID_SHROUDED_KEY_BAG {
+                private_key_der = Some(decrypt_pbes2_key(bag_ctx, password)?);
+                if !attr_rem.is_empty() {
+                    if let Ok((_, aset, _)) = der_read(attr_rem) {
+                        if let Ok((_, aseq, _)) = der_read(aset) {
+                            if let Ok((_, aoid, arem)) = der_read(aseq) {
+                                if aoid == OID_FRIENDLY_NAME {
+                                    if let Ok((_, vset, _)) = der_read(arem) {
+                                        if let Ok((_, vbytes, _)) = der_read(vset) {
+                                            friendly_name = String::from_utf8_lossy(vbytes).into_owned();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if bag_oid == OID_CERT_BAG {
+                let (_, cseq, _) = der_read(bag_ctx)?;
+                let (_, _coid, crem) = der_read(cseq)?;
+                let (_, cctx, _) = der_read(crem)?;
+                let (_, cert_octets, _) = der_read(cctx)?;
+                cert_chain_der.push(cert_octets.to_vec());
+            }
+        }
+
+        Ok(Pkcs12Bundle {
+            friendly_name,
+            private_key_der: private_key_der.ok_or(Pkcs12Error::MissingKeyBag)?,
+            cert_chain_der,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkcs12_pbes2_aes256_cbc_and_mac_verification_roundtrip() {
+        let bundle = Pkcs12Bundle {
+            friendly_name: String::from("gateway-tls-ed25519"),
+            private_key_der: b"FAKE_PKCS8_PRIVATE_KEY_DER_BYTES_0123456789".to_vec(),
+            cert_chain_der: vec![b"LEAF_CERT_DER".to_vec(), b"ROOT_CA_DER".to_vec()],
+        };
+        let pfx = bundle.encode_pfx(
+            b"vault-passphrase",
+            &[0x11u8; 16],
+            &[0x22u8; 16],
+            &[0x33u8; 16],
+            128,
+        );
+
+        let restored = Pkcs12Bundle::decode_pfx(&pfx, b"vault-passphrase").unwrap();
+        assert_eq!(restored, bundle);
+
+        assert_eq!(
+            Pkcs12Bundle::decode_pfx(&pfx, b"wrong-pass"),
+            Err(Pkcs12Error::MacVerificationFailed)
+        );
+    }
+}
